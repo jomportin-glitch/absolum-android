@@ -1,0 +1,1327 @@
+// Draws (docs/NVN.md, N6): replays the bind, state and draw commands of nvn_state.cpp into Vulkan. Everything a draw
+// reads from guest memory (vertices, indices, uniform and storage buffers, textures) is copied at replay time into
+// the submit's upload buffer: the replay runs right when the game submits and is waited for, so the memory holds
+// what the GPU would have read. Render targets become a dynamic-rendering pass, begun at the first draw and ended
+// before any transfer.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <cstring>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "nvn_draw_state.h"
+#include "nvn_ultrawide.h"
+#include "platform.h"
+
+namespace nx::nvn {
+
+using namespace nx::vk;
+
+// The replay state shared with nvn_draw_trace.cpp (nvn_draw_state.h).
+namespace replay {
+
+State g_state;
+Stats g_stats;
+uint64_t g_pipe_state_gen = 1;
+
+const uint8_t* guest_bytes(uint64_t gpu) {
+    uint64_t off = 0;
+    MemoryPool* p = pool_at_gpu(gpu, &off);
+    uint64_t host = p ? pool_host(*p, off) : 0;
+    return host ? reinterpret_cast<const uint8_t*>(host) : nullptr;
+}
+
+}  // namespace replay
+
+using namespace replay;
+
+namespace {
+
+bool g_rendering = false;
+bool g_render_pass = false;
+bool g_vertex_pending = false;  // a narrow pass-end barrier since the last one that covers vertex stages (G4)
+uint64_t g_pass_serial = 0, g_vertex_visible_at = 0;  // pass ends so far; the serial a full barrier covered
+uint64_t g_vertex_barriers = 0;
+
+// Off by default (NX_PASS_BARRIER_NARROW=1 turns it on): the first S23 run with it showed a black band over the course
+// background in 2 of 28 frames (phone_n6def, 15000 and 16200), a timing-dependent hazard of the DEBUG-2 #71 class.
+bool narrow_pass_barrier() {
+    static const bool on = std::getenv("NX_PASS_BARRIER_NARROW") != nullptr;
+    return on;
+}
+
+// A vertex shader sampling a rendered image after a narrow pass-end barrier: the pass ends (it cannot take a barrier
+// inside) and the writes so far are made visible to the vertex stages.
+void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs);  // the open pass is a render pass object (nvn_renderpass.cpp), not dynamic rendering
+Targets g_pass;           // what the open pass renders to
+GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass for gather_textures
+VkFormat g_pass_color_formats[8] = {};
+uint32_t g_pass_ufloat_colors = 0;
+VkFormat g_pass_depth_format = VK_FORMAT_UNDEFINED;
+uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
+uint32_t g_pass_layout_mask = 0;  // bit c: color c in COLOR_ATTACHMENT_OPTIMAL, bit 8: depth in DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+const GpuImage* g_feedback_imgs[9] = {};
+uint32_t g_feedback_n = 0;
+uint64_t g_dont_care_passes = 0;
+uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
+uint64_t g_submit_ns = 0;  // when the submit being replayed started
+VkExtent2D g_pass_extent{};
+VkExtent2D g_pass_area{};
+bool g_pass_area_tight = false;
+std::unordered_set<uint64_t> g_no_tight_area;  // targets that overflowed a tightened renderArea (sub-viewport atlases)
+
+uint64_t tight_area_key(const Targets& t) { return t.color_count && t.colors[0] ? t.colors[0] : t.depth; }
+
+// What this submit's command buffer already has bound and set. Vulkan keeps the pipeline, vertex and index buffers
+// and dynamic state of a command buffer across its dynamic-rendering passes, and most draws repeated what the draw
+// before them set (the vertex streams and the viewport of a whole pass): only what differs is recorded. Forgotten
+// at each submit, on another command buffer, and when something else binds a pipeline there (the masked clear's
+// fullscreen draw, nvn_mask_clear.cpp). NX_DRAW_SLOW: forgotten before every draw.
+struct Bound {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint32_t vertex_set = 0;  // bit s: binding s holds vertex[s]
+    Upload vertex[16];
+    bool has_index = false, has_dynamic = false;
+    Upload index;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    float blend[4] = {};
+    uint32_t raster[10] = {};  // raster_dynamic's inputs: stencil reference and masks per face, the depth bias
+} g_bound;
+uint64_t g_state_set = 0, g_state_kept = 0;  // state commands recorded and left out, for the log
+
+template <typename T>
+bool same_bytes(const T& a, const T& b) { return std::memcmp(&a, &b, sizeof(T)) == 0; }
+
+void bind_vertex(VkCommandBuffer cb, uint32_t binding, const Upload& u) {
+    Upload& now = g_bound.vertex[binding];
+    if ((g_bound.vertex_set >> binding & 1) && now.buffer == u.buffer && now.offset == u.offset) {
+        g_state_kept++;
+        return;
+    }
+    VkDeviceSize off = u.offset;
+    p_vkCmdBindVertexBuffers(cb, binding, 1, &u.buffer, &off);
+    now = u, g_bound.vertex_set |= 1u << binding, g_state_set++;
+}
+
+// Viewport, scissor, blend constants and the rasterizer's dynamic state (every pipeline declares them dynamic).
+void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc) {
+    Bound& b = g_bound;
+    const State& s = g_state;
+    uint32_t raster[10] = {s.stencil_ref[0],        s.stencil_ref[1],        s.stencil_compare_mask[0],
+                          s.stencil_compare_mask[1], s.stencil_write_mask[0], s.stencil_write_mask[1]};
+    std::memcpy(raster + 6, &s.bias_factor, 4), std::memcpy(raster + 7, &s.bias_units, 4);
+    std::memcpy(raster + 8, &s.bias_clamp, 4);
+    bool slack = s.depth.depth_test && equal_slack_pass(s.depth);
+    raster[9] = slack;
+    bool all = !b.has_dynamic;
+    b.has_dynamic = true;
+    auto differs = [&](bool d) { return (all || d) ? (g_state_set++, true) : (g_state_kept++, false); };
+    if (differs(!same_bytes(b.viewport, vp))) p_vkCmdSetViewport(cb, 0, 1, &vp), b.viewport = vp;
+    if (differs(!same_bytes(b.scissor, sc))) p_vkCmdSetScissor(cb, 0, 1, &sc), b.scissor = sc;
+    if (differs(std::memcmp(b.blend, s.blend_color, sizeof b.blend) != 0))
+        p_vkCmdSetBlendConstants(cb, s.blend_color), std::memcpy(b.blend, s.blend_color, sizeof b.blend);
+    if (differs(std::memcmp(b.raster, raster, sizeof raster) != 0))  // stencil reference and masks, depth bias
+        raster_dynamic(cb, slack), std::memcpy(b.raster, raster, sizeof raster);  // (nvn_raster.cpp)
+}
+
+// No colour image behind any of the targets' colour slots: P5R binds its shadow maps with two empty colour slots.
+bool depth_only(const Targets& t) {
+    for (uint32_t k = 0; k < t.color_count; k++)
+        if (t.colors[k]) return false;
+    return t.depth != 0;
+}
+
+struct LivePassStat {
+    uint32_t w = 0, h = 0, fmt = 0;
+    bool depth_only = false;
+    uint64_t passes = 0, draws = 0;
+};
+std::unordered_map<uint64_t, LivePassStat> g_live_passes;
+LivePassStat* g_cur_live_pass = nullptr;
+
+void begin_rendering(VkCommandBuffer cb, const Targets& t, VkExtent2D area_hint = {0, 0},
+                     uint32_t dont_care_colors = 0) {
+    if (clears_pending_other(t)) clears_flush(cb);  // other targets' clears first, in order
+    // An image never written (layout UNDEFINED) has nothing to load: loadOp CLEAR to zero, not a LOAD of whatever
+    // the memory held (G3, docs/nvn/DEBUG.md #50); a pending clear still wins (clears_apply). Env: bisecting.
+    static const bool load_undefined = std::getenv("NX_UNDEFINED_LOAD") != nullptr;
+    uint32_t fresh = 0;  // bit c colour c, bit 8 depth: begun cleared to 0 (depth 0, stencil 0)
+    uint32_t layout_mask = 0;
+    VkRenderingAttachmentInfo colors[8]{};
+    VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkExtent2D extent{UINT32_MAX, UINT32_MAX};
+    VkFormat formats[8]{};  // the views' (render pass objects)
+    uint32_t ufloat_colors = 0;
+    for (uint32_t k = 0; k < t.color_count; k++) {
+        colors[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        GpuImage* img = t.colors[k] ? image_of(t.colors[k]) : nullptr;
+        g_pass_images[k] = img;
+        if (!img) {
+            g_pass_color_formats[k] = unused_slot_format();
+            continue;
+        }
+        if (img->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << k;
+        const bool opt = use_optimal_layout(*img) && !is_feedback_image(img);
+        const VkImageLayout lay = opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (opt) layout_mask |= 1u << k;
+        transition(cb, *img, lay);
+        img->rendered = true;
+        img->fs_drawn_frame = replay_frame_index();
+        img->fs_skip_streak = 0;
+        if (img->view_type == VK_IMAGE_VIEW_TYPE_2D && img->nvn_format == 0x29 &&
+            ((img->height == 512 && (img->width == 640 || img->width == 544)) ||
+             (img->height == 1024 && (img->width == 1280 || img->width == 1088))))
+            refresh_frameskip_parity_alt();
+        uint32_t level = std::min<uint32_t>(t.views.level[k], img->levels - 1);
+        formats[k] = view_format(*img, t.views.format[k]);
+        g_pass_color_formats[k] = formats[k];
+        if (img->nvn_format == 0x3f || t.views.format[k] == 0x3f) ufloat_colors |= 1u << k;
+        colors[k].imageView = attachment_view(*img, level, t.views.layer[k], formats[k]);
+        // NX_TRACE_CUBES=<first frame>: writes into cube images from that frame on. With 400 from the start, the log
+        // ran out at the first 3D scene (frame ~171) and never reached a course load.
+        static const char* trace_cubes = std::getenv("NX_TRACE_CUBES");
+        static const uint64_t cube_from = trace_cubes ? std::strtoull(trace_cubes, nullptr, 10) : 0;
+        static int cube_logs = 0;
+        if (trace_cubes && (img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
+            g_frame >= cube_from && cube_logs++ < 2000)
+            log("cubes: render into %llx level %u layer %u (%ux%u, %u levels, %u layers) view %s",
+                (unsigned long long)t.colors[k], level, t.views.layer[k], img->width, img->height, img->levels,
+                img->layers, colors[k].imageView == img->view ? "WHOLE IMAGE (fallback)" : "ok");
+        colors[k].imageLayout = lay;
+        colors[k].loadOp = fresh >> k & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        colors[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        extent = {std::min(extent.width, std::max(1u, img->width >> level)),
+                  std::min(extent.height, std::max(1u, img->height >> level))};
+    }
+    GpuImage* dimg = t.depth ? image_of(t.depth) : nullptr;
+    g_pass_images[8] = dimg;
+    if (dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (dimg->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << 8;
+        const bool opt = use_optimal_layout(*dimg) && !is_feedback_image(dimg);
+        const VkImageLayout dlay = opt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (opt) layout_mask |= 1u << 8;
+        transition(cb, *dimg, dlay);
+        dimg->rendered = true;
+        dimg->fs_drawn_frame = replay_frame_index();
+        dimg->fs_skip_streak = 0;
+        uint32_t level = std::min<uint32_t>(t.views.level[8], dimg->levels - 1);
+        depth.imageView = attachment_view(*dimg, level, t.views.layer[8]);
+        depth.imageLayout = dlay;
+        depth.loadOp = fresh >> 8 & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depth.clearValue.depthStencil = {1.0f, 0};  // far (a fresh depth buffer; the course passes test LESS)
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        extent = {std::min(extent.width, std::max(1u, dimg->width >> level)),
+                  std::min(extent.height, std::max(1u, dimg->height >> level))};
+    } else {
+        dimg = nullptr;
+    }
+    if (dimg && depth_only(t)) {  // depth-only targets (P5R: its shadow maps), once each
+        uint64_t pk = (uint64_t(dimg->width) << 32) | (uint64_t(dimg->height) << 16) | (dimg->nvn_format & 0xFFFFu) | (1ull << 63);
+        LivePassStat& ps = g_live_passes[pk];
+        ps.w = dimg->width; ps.h = dimg->height; ps.fmt = dimg->nvn_format; ps.depth_only = true;
+        ps.passes++;
+        g_cur_live_pass = &ps;
+    } else if (t.color_count && g_pass_images[0]) {
+        GpuImage* c0 = g_pass_images[0];
+        uint64_t pk = (uint64_t(c0->width) << 32) | (uint64_t(c0->height) << 16) | (c0->nvn_format & 0xFFFFu);
+        LivePassStat& ps = g_live_passes[pk];
+        ps.w = c0->width; ps.h = c0->height; ps.fmt = c0->nvn_format; ps.depth_only = false;
+        ps.passes++;
+        g_cur_live_pass = &ps;
+    } else {
+        g_cur_live_pass = nullptr;
+    }
+    if (dimg && depth_only(t)) {  // depth-only targets (P5R: its shadow maps), once each
+        static std::vector<const GpuImage*> seen;
+        if (seen.size() < 32 && std::find(seen.begin(), seen.end(), dimg) == seen.end()) {
+            seen.push_back(dimg);
+            log("nvn: depth-only pass into %llx: %ux%u, %u layers, format %d, level %u layer %u",
+                (unsigned long long)t.depth, dimg->width, dimg->height, dimg->layers, int(dimg->format),
+                t.views.level[8], t.views.layer[8]);
+        }
+    }
+    if (extent.width == UINT32_MAX) extent = {1, 1};
+    VkRenderingAttachmentInfo stencil = depth;  // same view, its own loadOp
+    uint32_t cleared = clears_apply(t, colors, depth, stencil);  // pending clears of these targets: loadOp CLEAR
+    if (dont_care_colors) {
+        bool any_dc = false;
+        for (uint32_t k = 0; k < t.color_count; k++) {
+            if ((dont_care_colors >> k & 1u) && colors[k].imageView && colors[k].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                colors[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                any_dc = true;
+            }
+        }
+        if (any_dc) g_dont_care_passes++;
+    }
+    // Tighten renderArea on tile GPUs (Adreno TBDR) when the game draws into a sub-region of an oversized target
+    // (e.g. ArcSys handheld mode draws 1280x720 inside 1920x1080 targets). Fresh or cleared attachments keep the full
+    // extent so LOAD_OP_CLEAR initializes the entire target; later LOAD passes touch only the active tile band (+16px
+    // pad rounded to 32px tile boundaries for bilinear border texels). NX_FULL_RENDER_AREA=1 disables tightening.
+    VkExtent2D area = extent;
+    static const bool full_area = std::getenv("NX_FULL_RENDER_AREA") != nullptr;
+    const uint64_t tak = tight_area_key(t);
+    if (!full_area && !fresh && !cleared && area_hint.width > 0 && area_hint.height > 0 &&
+        (!tak || !g_no_tight_area.count(tak))) {
+        uint32_t ax = std::min(extent.width, (area_hint.width + 16u + 31u) & ~31u);
+        uint32_t ay = std::min(extent.height, (area_hint.height + 16u + 31u) & ~31u);
+        if (ax > 0 && ay > 0 && uint64_t(ax) * ay <= uint64_t(extent.width) * extent.height * 3 / 4)
+            area = {ax, ay};
+    }
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, area};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = t.color_count;
+    ri.pColorAttachments = colors;
+    if (dimg) {
+        if (dimg->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &depth;
+        if (dimg->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &stencil;
+    }
+    g_render_pass = render_pass_objects();
+    if (g_render_pass)
+        begin_render_pass(cb, t.color_count, formats, colors, dimg ? dimg->format : VK_FORMAT_UNDEFINED, depth, stencil,
+                          extent, area);
+    else
+        p_vkCmdBeginRendering(cb, &ri);
+    g_rendering = true;
+    g_pass_written = cleared | fresh;  // as a clear inside the pass: sampling it needs it stored first
+    g_pass_layout_mask = layout_mask;
+    trace_pass("begin: cleared, fresh", t, cleared, fresh);
+    g_pass = t;
+    g_pass_ufloat_colors = ufloat_colors;
+    g_pass_depth_format = dimg ? dimg->format : VK_FORMAT_UNDEFINED;
+    g_pass_extent = extent;
+    g_pass_area = area;
+    g_pass_area_tight = area.width < extent.width || area.height < extent.height;
+}
+
+uint64_t g_dump_draws = 0, g_dump_request = 0;
+
+// The graphics stages bound now: one program for all of them (its own list), or a vertex and a fragment program
+// bound separately (their stages gathered in `out`).
+const std::vector<const ShaderInfo*>* bound_graphics_shaders(std::vector<const ShaderInfo*>& out) {
+    const uint64_t pv = g_state.stage_programs[0], pf = g_state.stage_programs[1];
+    if (pv == pf) return program_shaders(pv);
+    out.clear();
+    if (const auto* sh = program_shaders(pv))
+        for (const ShaderInfo* s : *sh)
+            if (s->stage == ShaderStage::Vertex) out.push_back(s);
+    if (const auto* sh = program_shaders(pf))
+        for (const ShaderInfo* s : *sh)
+            if (s->stage == ShaderStage::Fragment) out.push_back(s);
+    return &out;
+}
+
+// DispatchCompute: the bound program's compute stage over (x, y, z) groups, outside render passes, then a barrier
+// so what it wrote is visible to what follows.
+void dispatch(VkCommandBuffer cb, const Cmd& c) {
+    static const bool off = std::getenv("NX_NO_COMPUTE") != nullptr;  // debug: skip compute dispatches
+    if (off) return;
+    const auto* shaders = program_shaders(g_state.stage_programs[5]);
+    const ShaderInfo* cs = nullptr;
+    if (shaders)
+        for (const ShaderInfo* s : *shaders)
+            if (s->stage == ShaderStage::Compute) cs = s;
+    if (!cs) return;
+    static const bool skip_warm = std::getenv("NX_SKIP_COMPUTE_WARM") && std::getenv("NX_SKIP_COMPUTE_WARM")[0] == '1';
+    if (skip_warm) {
+        struct CsWarm {
+            uint32_t seen = 0;
+            uint64_t last_frame = 0;
+            int8_t writes_texel = -1;  // -1 unknown, 0 no, 1 writes a StorageTexelBuffer (e.g. UE4 GPUSkinCache/Morph)
+        };
+        static std::unordered_map<const ShaderInfo*, CsWarm> cs_seen;
+        const uint64_t f = g_frame.load(std::memory_order_relaxed);
+        CsWarm& w = cs_seen[cs];
+        if (w.writes_texel < 0) {
+            w.writes_texel = 0;
+            uint64_t img_mask = written_image_bindings(cs);
+            if (img_mask) {
+                for (const DescriptorBinding& b : cs->refl.bindings) {
+                    if (b.set == 3 && b.type == DescriptorType::StorageTexelBuffer &&
+                        (b.binding >= 64 || (img_mask >> b.binding & 1))) {
+                        w.writes_texel = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (f > w.last_frame + 120) w.seen = 0;  // re-warm after scene transitions / menus
+        w.last_frame = f;
+        // Never skip StorageTexelBuffer compute shaders (UE4 skeletal/morph skinning): characters use stepped
+        // anime keyframes that may fire only on a skipped tick; skipping them leaves character bodies/parts missing
+        // or detached. Non-texel compute shaders (e.g. tiled light culling grids) are safe to skip on skipped ticks.
+        if (render_skipped() && w.seen >= 16) {
+            if (!w.writes_texel) return;
+        }
+        if (w.seen < 16) w.seen++;
+    }
+    uint32_t x = uint32_t(c.i[0]), y = uint32_t(c.i[1]), z = uint32_t(c.i[2]);
+    const uint8_t* args = c.n == 1 ? guest_bytes(c.a[0]) : nullptr;  // indirect: {x, y, z}
+    if (c.n == 1 && !args) return;
+    // Written by an earlier dispatch of this submit: only the GPU knows them (vkCmdDispatchIndirect, below).
+    bool gpu_args = args && !written_separate() && written_overlaps(args, 12);
+    if (args && !gpu_args) std::memcpy(&x, args, 4), std::memcpy(&y, args + 4, 4), std::memcpy(&z, args + 8, 4);
+    if (!gpu_args && (!x || !y || !z)) return;
+    cs = resolve_buffer_textures(cs);
+    trace_compute_once(cs, x, y, z);  // 0, 0, 0 for GPU arguments
+    trace_nan_dispatch(cs);
+    std::vector<const ShaderInfo*> stages{cs};
+    const ProgramLayout& layout = program_layout(stages);
+    VkPipeline pipeline = compute_pipeline(cs, layout);
+    if (!pipeline) return;
+    draw_end_rendering(cb, 2);
+    frame_mark_gpu_work();
+    g_res_scale_target = 1.0f;
+    g_feedback_n = 0;
+    gather_textures(stages);
+    build_sets(cb, stages, layout);
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    bind_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout);
+    if (gpu_profile_on()) gpu_profile_mark(cb, "compute " + cs->hash);
+    if (!gpu_args || !written_indirect(cb, args)) p_vkCmdDispatch(cb, x, y, z);
+    if (gpu_profile_on()) gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+    g_stats.dispatches++;
+}
+
+void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs) {
+    if (!g_vertex_pending || !vs) return;
+    bool reads = false;
+    for (size_t k = 0; k < g_textures.bindings.size() && !reads; k++)
+        if (g_textures.bindings[k].first == vs && k < g_textures.resolved.size() && g_textures.resolved[k].texture) {
+            GpuImage* img = g_textures.resolved[k].img ? g_textures.resolved[k].img : image_of(g_textures.resolved[k].texture);
+            if (img) reads = img->rendered && img->rendered_at > g_vertex_visible_at;
+        }
+    if (!reads) return;
+    draw_end_rendering(cb, 1);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0,
+                           nullptr, 0, nullptr);
+    g_vertex_pending = false, g_vertex_barriers++, g_vertex_visible_at = g_pass_serial;
+}
+
+// NX_SHADOWS=0 (the launcher's "Sombras: desactivadas"): no draws into shadow maps, the square depth-only targets of
+// 512 or more (P5R: 2048 and 1024, D32). Their clears stay: the maps say "lit" everywhere.
+bool shadow_draw_skipped(const Targets& t) {
+    static const bool off = [] {
+        const char* e = std::getenv("NX_SHADOWS");
+        return e && e[0] == '0';
+    }();
+    if (!off || !depth_only(t)) return false;
+    const GpuImage* d = image_of(t.depth);
+    return d && d->width == d->height && d->width >= 512 && !(d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+}
+
+// NX_DISABLE_BLOOM=1 (the launcher's "Post-procesado: desactivado"): no draws into bloom/blur mip chains.
+bool bloom_draw_skipped(const Targets& t) {
+    static const bool off = [] {
+        const char* e = std::getenv("NX_DISABLE_BLOOM");
+        return e && (e[0] == '1' || std::strcmp(e, "true") == 0);
+    }();
+    if (!off) return false;
+    if (t.color_count > 0 && t.views.level[0] > 0) return true;
+    return false;
+}
+
+// Live experiments while playing (debugging HUD glitches without a restart): a file named live_flags in the data
+// folder holds words, read about once a second while it exists (removing it turns them off). ui_always: draws into a
+// 1280x720 or larger RGBA8 target that test depth use ALWAYS (draw order alone, as if no depth buffer).
+// ui_nowrite: those draws do not write depth.
+enum : uint32_t { kLiveUiAlways = 1, kLiveUiNoWrite = 2 };
+uint32_t live_flags() {
+    static uint64_t next_check = 0;
+    static uint32_t flags = 0;
+    const uint64_t f = g_frame.load();
+    if (f < next_check) return flags;
+    next_check = f + 30;
+    uint32_t now = 0;
+    if (FILE* file = plat::fopen_utf8(plat::data_root() + "/live_flags", "rb")) {
+        char words[256] = {};
+        std::fread(words, 1, sizeof words - 1, file);
+        std::fclose(file);
+        if (std::strstr(words, "ui_always")) now |= kLiveUiAlways;
+        if (std::strstr(words, "ui_nowrite")) now |= kLiveUiNoWrite;
+    }
+    if (now != flags) log("live_flags: %x (was %x) at frame %llu", now, flags, (unsigned long long)f);
+    flags = now;
+    return flags;
+}
+
+bool live_ui_draw(const Targets& t) {
+    const Texture* t0 = t.color_count && t.colors[0] ? get<Texture>(t.colors[0]) : nullptr;
+    return t0 && t0->width >= 1280 && t0->format == 0x25 && t.depth && g_state.depth.depth_test;
+}
+
+// NX_DONT_CARE_FULLSCREEN=1: on a tile GPU (Adreno TBDR), a fullscreen opaque pass (Tonemapper, TAA, FXAA, Bloom)
+// overwrites 100% of every pixel; using LOAD_OP_DONT_CARE instead of LOAD_OP_LOAD skips loading the entire color target
+// from DDR into GMEM before overwriting it.
+uint32_t compute_dont_care_colors(const Targets& tt, const ShaderInfo* vs, const ShaderInfo* fs, uint32_t mode,
+                                  bool indexed, const Cmd& c) {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_DONT_CARE_FULLSCREEN");
+        return e && e[0] == '1';
+    }();
+    if (!on || !vs || !fs || fs->refl.has_kill || tt.color_count == 0) return 0;
+    if (g_state.alpha_to_coverage || g_state.polygon.mode < 2) return 0;
+    if (tt.depth && (g_state.depth.depth_test || g_state.depth.stencil_test)) return 0;
+    uint32_t cand = 0;
+    for (const ShaderIo& io : fs->refl.outputs)
+        if (io.location < tt.color_count && tt.colors[io.location] && !g_state.color.blend_enable[io.location] &&
+            (g_state.mask.mask[io.location] & 0xF) == 0xF)
+            cand |= 1u << io.location;
+    if (!cand) return 0;
+    VkExtent2D extent{UINT32_MAX, UINT32_MAX};
+    for (uint32_t k = 0; k < tt.color_count; k++) {
+        GpuImage* img = tt.colors[k] ? image_of(tt.colors[k]) : nullptr;
+        if (!img) continue;
+        uint32_t level = std::min<uint32_t>(tt.views.level[k], img->levels - 1);
+        extent = {std::min(extent.width, std::max(1u, img->width >> level)),
+                  std::min(extent.height, std::max(1u, img->height >> level))};
+    }
+    if (GpuImage* dimg = tt.depth ? image_of(tt.depth) : nullptr; dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        uint32_t level = std::min<uint32_t>(tt.views.level[8], dimg->levels - 1);
+        extent = {std::min(extent.width, std::max(1u, dimg->width >> level)),
+                  std::min(extent.height, std::max(1u, dimg->height >> level))};
+    }
+    if (extent.width == UINT32_MAX || extent.width < 16 || extent.height < 16) return 0;
+    if (g_state.has_viewport) {
+        float vx = float(g_state.viewport[0]), vy = float(g_state.viewport[1]);
+        float vw = float(g_state.viewport[2]), vh = float(g_state.viewport[3]);
+        if (g_uw_wide) {
+            int32_t ix = int32_t(vx), iw = int32_t(vw);
+            uw_span(ix, iw, extent.width);
+            vx = float(ix), vw = float(iw);
+        } else if (g_res_scale_target < 0.999f) {
+            vx *= g_res_scale_target, vy *= g_res_scale_target;
+            vw *= g_res_scale_target, vh *= g_res_scale_target;
+        }
+        if (vx > 0.5f || vy > 0.5f || vx + vw < float(extent.width) - 0.5f || vy + vh < float(extent.height) - 0.5f)
+            return 0;
+    }
+    if (g_state.has_scissor) {
+        int32_t sx = std::max(0, g_state.scissor[0]), sy = std::max(0, g_state.scissor[1]);
+        int32_t sw = std::max(0, g_state.scissor[2]), sh = std::max(0, g_state.scissor[3]);
+        if (g_uw_wide) {
+            uw_span(sx, sw, extent.width);
+        } else if (g_res_scale_target < 0.999f) {
+            res_scale_span(sx, sw, g_res_scale_target, extent.width);
+            res_scale_span(sy, sh, g_res_scale_target, extent.height);
+        }
+        if (sx > 0 || sy > 0 || uint32_t(sx + sw) < extent.width || uint32_t(sy + sh) < extent.height) return 0;
+    }
+    const VkPrimitiveTopology topo = vk_topology(mode);
+    const uint32_t count = uint32_t(indexed ? c.i[0] : c.i[1]);
+    const bool valid_tri = (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (count == 3 || count == 6)) ||
+                           (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && count == 4);
+    if (!valid_tri) return 0;
+    if (vs->refl.inputs.empty()) return cand;  // procedural gl_VertexIndex fullscreen triangle/quad
+    const ShaderIo& io0 = vs->refl.inputs[0];
+    if (io0.location >= g_state.attribs.size()) return 0;
+    const VertexAttrib& va = g_state.attribs[io0.location];
+    if (va.stream >= 15 || va.stream >= g_state.streams.size()) return 0;
+    const VkFormat vfmt = vk_vertex_format(va.format);
+    if (vfmt != VK_FORMAT_R32G32_SFLOAT && vfmt != VK_FORMAT_R32G32B32_SFLOAT &&
+        vfmt != VK_FORMAT_R32G32B32A32_SFLOAT)
+        return 0;
+    const VertexStream& st = g_state.streams[va.stream];
+    if (st.divisor != 0) return 0;
+    const Range& vr = g_state.vertex_buffers[va.stream];
+    const uint8_t* vp = vr.address ? guest_bytes(vr.address) : nullptr;
+    if (!vp || written_overlaps(vp, std::min<uint64_t>(vr.size, 4096))) return 0;
+    const uint8_t* ip = indexed ? guest_bytes(c.a[0]) : nullptr;
+    const uint32_t isz = indexed ? index_size(c.mask) : 0;
+    if (indexed && (!ip || !isz || written_overlaps(ip, uint64_t(count) * isz))) return 0;
+    float mnx = 1e30f, mxx = -1e30f, mny = 1e30f, mxy = -1e30f;
+    for (uint32_t k = 0; k < count; k++) {
+        int64_t vi = indexed ? (int64_t(isz == 2 ? reinterpret_cast<const uint16_t*>(ip)[k]
+                                       : isz == 4 ? reinterpret_cast<const uint32_t*>(ip)[k]
+                                                  : ip[k]) +
+                                int64_t(c.i[1]))
+                             : (int64_t(uint32_t(c.i[0])) + int64_t(k));
+        if (vi < 0) return 0;
+        uint64_t off = uint64_t(vi) * st.stride + va.offset;
+        if (off + 8 > vr.size) return 0;
+        float xy[2];
+        std::memcpy(xy, vp + off, 8);
+        if (!std::isfinite(xy[0]) || !std::isfinite(xy[1])) return 0;
+        mnx = std::min(mnx, xy[0]), mxx = std::max(mxx, xy[0]);
+        mny = std::min(mny, xy[1]), mxy = std::max(mxy, xy[1]);
+    }
+    const bool overscan_ndc = (mnx <= -0.99f && mxx >= 2.9f && mny <= -0.99f && mxy >= 2.9f) ||
+                              (mnx <= -2.9f && mxx >= 0.99f && mny <= -2.9f && mxy >= 0.99f) ||
+                              (mnx <= -0.99f && mxx >= 2.9f && mny <= -2.9f && mxy >= 0.99f) ||
+                              (mnx <= -2.9f && mxx >= 0.99f && mny <= -0.99f && mxy >= 2.9f);
+    const bool pixel_full = mnx <= 0.5f && mny <= 0.5f && mxx >= float(extent.width) - 0.5f &&
+                            mxy >= float(extent.height) - 0.5f;
+    bool vs_has_ubo = false;
+    for (const DescriptorBinding& b : vs->refl.bindings)
+        if (b.nvn.source == NvnSource::UniformBlock || b.nvn.source == NvnSource::StorageBuffer) {
+            vs_has_ubo = true;
+            break;
+        }
+    const bool ndc_full = !vs_has_ubo && mnx <= -0.99f && mxx >= 0.99f && mny <= -0.99f && mxy >= 0.99f;
+    // UE4 FDrawRectangleVertexShader draws a single 3-vertex fullscreen triangle with NDC [-1..1] vertices + UBO UV scale.
+    const bool tri3_ndc = (count == 3 && topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && mnx <= -0.99f &&
+                           mxx >= 0.99f && mny <= -0.99f && mxy >= 0.99f);
+    if (overscan_ndc || pixel_full || ndc_full || tri3_ndc) return cand;
+    static int miss_logs = 0;
+    if (extent.width >= 320 && miss_logs < 10) {
+        miss_logs++;
+        log("nvn dont_care skip: %ux%u vs %s fs %s cnt %u idx %d ubo %d xy [%.2f..%.2f, %.2f..%.2f]", extent.width,
+            extent.height, vs->hash.c_str(), fs->hash.c_str(), count, int(indexed), int(vs_has_ubo), mnx, mxx, mny,
+            mxy);
+    }
+    return 0;
+}
+
+bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, const Cmd& c) {
+    g_stats.total++;
+    if (g_state.rasterizer_discard || !g_state.render_enable) return false;  // nothing reaches the targets
+    if (shadow_draw_skipped(t)) return false;
+    if (bloom_draw_skipped(t)) return false;
+    if (render_skipped()) {
+        bool keep = g_rendering && targets_same(g_pass, t);
+        if (!keep)
+            for (uint32_t k = 0; k < t.color_count; k++)
+                if (t.colors[k] && target_must_not_skip(image_of(t.colors[k]))) {
+                    keep = true;
+                    break;
+                }
+        if (!keep && t.depth && target_must_not_skip(image_of(t.depth))) keep = true;
+        if (!keep) {
+            // Detect period-2 parity starvation ONLY on Character Select offscreen portrait capture targets
+            // (1280x1024 / 640x512 5:4 captures, or 1024x1024 / 512x512 f0x9a captures). Never trigger on
+            // gameplay stage reflection targets (e.g. 512x512 f0x2e) so Training Mode stays at full 60 Hz D,S,D,S.
+            const uint64_t rf = replay_frame_index();
+            for (uint32_t k = 0; k < t.color_count; k++) {
+                if (!t.colors[k] || is_window_texture(t.colors[k])) continue;
+                GpuImage* img = image_of(t.colors[k]);
+                if (!img || img->view_type != VK_IMAGE_VIEW_TYPE_2D) continue;
+                // Only match Character Select's portrait capture targets (640x512 / 544x512 / 1280x1024 / 1088x1024 f0x29).
+                // Do NOT match 512x512 f0x9a, which also exists in Training Mode and leaked parity-break into gameplay.
+                const bool cs_portrait =
+                    img->nvn_format == 0x29 &&
+                    ((img->height == 512 && (img->width == 640 || img->width == 544)) ||
+                     (img->height == 1024 && (img->width == 1280 || img->width == 1088)));
+                if (!cs_portrait) continue;
+                if (img->fs_skip_frame != rf && img->fs_drawn_frame != rf) {
+                    img->fs_skip_frame = rf;
+                    if (++img->fs_skip_streak >= 2) {
+                        img->fs_skip_streak = 0;
+                        notify_frameskip_parity_starved(img->width, img->height, img->nvn_format, rf);
+                    }
+                }
+            }
+            g_stats.frame_skipped++;
+            return false;
+        }
+    }
+    frame_mark_gpu_work();
+    static thread_local std::vector<const ShaderInfo*> combined;
+    const auto* shaders = bound_graphics_shaders(combined);
+    if (!shaders || shaders->empty()) {
+        g_stats.no_program++;
+        return false;
+    }
+    const ShaderInfo* vs = nullptr;
+    const ShaderInfo* fs = nullptr;
+    for (const ShaderInfo* s : *shaders) {
+        if (s->stage == ShaderStage::Vertex) vs = s;
+        if (s->stage == ShaderStage::Fragment) fs = s;
+    }
+    if (!vs) {
+        g_stats.no_vertex++;
+        return false;
+    }
+    std::vector<const ShaderInfo*> swapped;  // NX_SWAP_FS / NX_SKIP_FS (nvn_draw_trace.cpp)
+    if (!debug_shader_overrides(shaders, fs, swapped)) return false;
+    static thread_local std::vector<const ShaderInfo*> buf_patched;
+    {
+        const ShaderInfo* pvs = resolve_buffer_textures(vs);
+        const ShaderInfo* pfs = resolve_buffer_textures(fs);
+        if (pvs != vs || pfs != fs) {
+            buf_patched.clear();
+            for (const ShaderInfo* s : *shaders)
+                buf_patched.push_back(s == vs ? pvs : s == fs ? pfs : s);
+            vs = pvs;
+            fs = pfs;
+            shaders = &buf_patched;
+        }
+    }
+    const ProgramLayout& layout = program_layout(*shaders);
+
+    // NX_SNAP_FS_BEFORE=<hash>[@<first draw>]: snapshot colour target 0 before draws with that fragment shader
+    // (what a feedback pass like a tonemap reads), 8 at most.
+    {
+        static const std::string before = std::getenv("NX_SNAP_FS_BEFORE") ? std::getenv("NX_SNAP_FS_BEFORE") : "";
+        static const uint64_t from = before.find('@') != std::string::npos
+                                         ? std::strtoull(before.c_str() + before.find('@') + 1, nullptr, 10) : 0;
+        static int taken = 0;
+        bool match = (fs && before.compare(0, 16, fs->hash) == 0) || before.compare(0, 16, vs->hash) == 0;
+        if (!before.empty() && match && g_stats.total >= from && taken < 8 &&
+            t.color_count && t.colors[0])
+            if (GpuImage* img = image_of(t.colors[0])) {
+                taken++;
+                draw_end_rendering(cb, 6);
+                debug_snapshot(cb, *img, 0xB0000000ull + g_stats.total);
+            }
+    }
+    static const bool prof = std::getenv("NX_REPLAY_PROFILE") && std::getenv("NX_REPLAY_PROFILE")[0] == '1';
+    static uint64_t rp_gather = 0, rp_sets = 0, rp_inputs = 0, rp_pass = 0, rp_pipe = 0, rp_draws = 0;
+    const uint64_t tp0 = prof ? plat::monotonic_ns() : 0;
+    // Textures first: an upload or a layout change cannot happen inside the render pass.
+    uint32_t gathered = gather_textures(*shaders);
+    const uint64_t tp1 = prof ? plat::monotonic_ns() : 0;
+    {   // NX_DUMP_DRAW_TEXTURES=<fs hash>@<draw>: the images the first such draw samples, snapshotted (frames/00000_c00000NN)
+        static const char* env = std::getenv("NX_DUMP_DRAW_TEXTURES");
+        static int done_count = 0;
+        static bool said = false;
+        if (env && !said && fs) said = true, log("nvn: draw-textures watch %s, first fs %s total %llu", env, fs->hash.c_str(), (unsigned long long)g_stats.total);
+        if (env && done_count < 6 && fs && std::strncmp(env, fs->hash.c_str(), 16) == 0 && env[16] == '@' &&
+            g_stats.total >= std::strtoull(env + 17, nullptr, 10)) {
+            const uint64_t tag = uint64_t(done_count++) << 8;
+            draw_end_rendering(cb, 6);
+            for (size_t k = 0; k < g_textures.resolved.size(); k++) {
+                const ResolvedTexture& r = g_textures.resolved[k];
+                GpuImage* img = r.texture ? image_of(r.texture) : nullptr;
+                log("draw textures %zu: texture %llx image %p %ux%u fmt %d levels %u layers %u uploaded %d rendered %d", k,
+                    (unsigned long long)r.texture, (void*)img, img ? img->width : 0, img ? img->height : 0,
+                    img ? int(img->format) : 0, img ? img->levels : 0, img ? img->layers : 0, img ? int(img->uploaded) : 0,
+                    img ? int(img->rendered) : 0);
+                if (img)
+                    for (uint32_t l = 0; l < (img->layers > 1 ? std::min(img->layers, 12u) : 1u); l++) {
+                        g_snap_layer = l, g_snap_level = 0;
+                        debug_snapshot(cb, *img, 0xC0000000ull + tag * 4096 + k * 16 + l);
+                    }
+                g_snap_layer = 0;
+            }
+        }
+    }
+    // A pass that neither tests nor writes depth but keeps its depth image bound while sampling that same image (the
+    // world map's depth-to-colour linearization, fs 0aa56d1b): on Metal the image is then attached and read in one
+    // encoder, which is undefined, and the copy came out 0 everywhere; the composite then took the player for
+    // occluded (a flat silhouette, issue #50; DEBUG-2.md #67). The depth is unused: the pass runs without it.
+    // NX_KEEP_SAMPLED_DEPTH=1: as before.
+    Targets detached;
+    const Targets& tt = [&]() -> const Targets& {
+        static const bool keep = std::getenv("NX_KEEP_SAMPLED_DEPTH") != nullptr;
+        const DepthStencilInfo& d = g_state.depth;
+        if (keep || !t.depth || d.depth_test || d.depth_write || d.stencil_test) return t;
+        GpuImage* dimg = image_of(t.depth);
+        if (!dimg) return t;
+        for (const ResolvedTexture& r : g_textures.resolved)
+            if (r.texture && (r.img ? r.img : image_of(r.texture)) == dimg) {
+                static uint64_t n = 0;
+                if (n++ == 0) log("nvn: a pass samples its own unused depth image: drawn without it (#50)");
+                detached = t, detached.depth = 0;
+                return detached;
+            }
+        return t;
+    }();
+    vertex_read_barrier(cb, vs);  // G4
+    g_uw_wide = false;  // NX_ULTRAWIDE: is this draw's target a widened one (viewport, scissor, clears, vs scale)
+    g_res_scale_target = 1.0f;
+    if (uw_on() || res_scale_on()) {
+        GpuImage* wi = t.color_count && t.colors[0] ? image_of(t.colors[0]) : (t.depth ? image_of(t.depth) : nullptr);
+        if (wi) {
+            g_uw_wide = wi->uw;
+            g_res_scale_target = wi->res_scale;
+        }
+    }
+    VkExtent2D area_hint{0, 0};
+    if (g_state.has_viewport && !g_uw_wide && g_state.viewport[2] > 0 && g_state.viewport[3] > 0) {
+        int64_t x1 = int64_t(g_state.viewport[0]) + g_state.viewport[2];
+        int64_t y1 = int64_t(g_state.viewport[1]) + g_state.viewport[3];
+        if (g_res_scale_target < 0.999f) {
+            x1 = int64_t(std::ceil(double(x1) * double(g_res_scale_target)));
+            y1 = int64_t(std::ceil(double(y1) * double(g_res_scale_target)));
+        }
+        if (x1 > 0 && y1 > 0 && x1 <= UINT32_MAX && y1 <= UINT32_MAX)
+            area_hint = {uint32_t(x1), uint32_t(y1)};
+    }
+    uint32_t slice_count = 1;
+    {
+        uint32_t inst = uint32_t(std::max(1, c.i[3]));
+        if (tt.color_count == 1 && !tt.depth && tt.colors[0] && tt.views.layer[0] == 0 && inst > 1) {
+            if (GpuImage* img = image_of(tt.colors[0]); img && img->view_type == VK_IMAGE_VIEW_TYPE_3D && img->depth > 1) {
+                uint32_t level = std::min<uint32_t>(tt.views.level[0], img->levels - 1);
+                slice_count = std::min(inst, std::max(1u, img->depth >> level));
+                // Cache static <=64x64 3D color-grading LUT draws (UE4 CombineLUTs runs 32 Vulkan render passes
+                // per LUT — 64 passes/frame on Character Select — even when its UBOs and LUT inputs haven't changed).
+                static const bool lut_cache_on = !(std::getenv("NX_LUT3D_CACHE") && std::getenv("NX_LUT3D_CACHE")[0] == '0');
+                if (lut_cache_on && slice_count >= 16 && img->width <= 64 && img->height <= 64 &&
+                    !g_state.color.blend_enable[0]) {
+                    bool all_static = true;
+                    uint64_t h = 0x9E3779B97F4A7C15ull;
+                    auto mix = [&](uint64_t v) {
+                        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+                        h ^= h >> 32;
+                    };
+                    mix(uintptr_t(vs));
+                    mix(uintptr_t(fs));
+                    mix(uint64_t(slice_count) | (uint64_t(tt.views.level[0]) << 16) | (uint64_t(c.i[2]) << 32));
+                    for (const ResolvedTexture& r : g_textures.resolved) {
+                        GpuImage* si = r.img ? r.img : (r.texture ? image_of(r.texture) : nullptr);
+                        if (si && si->rendered) {
+                            all_static = false;
+                            break;
+                        }
+                        mix(uintptr_t(si ? si->image : VK_NULL_HANDLE));
+                        mix(r.texture);
+                    }
+                    if (all_static) {
+                        for (int st = 0; st <= 1 && all_static; st++) {
+                            const ShaderInfo* sh = st == 0 ? vs : fs;
+                            if (!sh) continue;
+                            for (const DescriptorBinding& b : sh->refl.bindings) {
+                                if (b.set == 1 || b.set == 3) {
+                                    all_static = false;
+                                    break;
+                                }
+                                if (b.set != 0) continue;
+                                if (b.nvn.source == NvnSource::UniformBlock ||
+                                    b.nvn.source == NvnSource::UniformAsStorage) {
+                                    if (b.nvn.index < 0 || b.nvn.index >= 18) continue;
+                                    const Range& rng = g_state.uniforms[st][b.nvn.index];
+                                    mix(uint64_t(st) | (uint64_t(b.nvn.index) << 4) | (rng.size << 12));
+                                    if (rng.address && rng.size) {
+                                        const uint8_t* p = guest_bytes(rng.address);
+                                        if (!p) {
+                                            all_static = false;
+                                            break;
+                                        }
+                                        mix(hash_bytes(p, std::min<uint64_t>(rng.size, 65536)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (all_static) {
+                        static std::unordered_map<uint64_t, uint64_t> g_lut3d_cache;
+                        const uint64_t img_key = uint64_t(img->image) ^ (uintptr_t(img) << 1);
+                        if (img->rendered) {
+                            if (auto it = g_lut3d_cache.find(img_key); it != g_lut3d_cache.end() && it->second == h) {
+                                static uint64_t skipped = 0;
+                                if (++skipped == 1 || skipped % 1000 == 0)
+                                    log("nvn: 3D LUT cache hit #%llu (%ux%ux%u, skipped %u render passes)",
+                                        (unsigned long long)skipped, img->width, img->height, slice_count, slice_count);
+                                return false;
+                            }
+                        }
+                        if (g_lut3d_cache.size() > 64) g_lut3d_cache.clear();
+                        g_lut3d_cache[img_key] = h;
+                    }
+                }
+            }
+        }
+    }
+    bool need_break = gathered & kNeedBreak;
+    g_feedback_n = 0;
+    if (optimal_layouts() && !g_textures.resolved.empty()) {
+        auto add_fb = [&](GpuImage* img) {
+            if (!img || !use_optimal_layout(*img)) return;
+            for (ResolvedTexture& r : g_textures.resolved) {
+                GpuImage* si = r.img ? r.img : (r.texture ? image_of(r.texture) : nullptr);
+                if (si == img) {
+                    if (g_feedback_n < 9) g_feedback_imgs[g_feedback_n++] = img;
+                    if (img->layout != VK_IMAGE_LAYOUT_GENERAL) {
+                        r.ready = false;
+                        need_break = true;
+                    }
+                    break;
+                }
+            }
+        };
+        for (uint32_t k = 0; k < tt.color_count; k++)
+            if (tt.colors[k]) add_fb(image_of(tt.colors[k]));
+        if (tt.depth) add_fb(image_of(tt.depth));
+        if (g_feedback_n && g_rendering) {
+            for (uint32_t k = 0; k < g_pass.color_count; k++)
+                if ((g_pass_layout_mask >> k & 1u) && is_feedback_image(g_pass_images[k])) need_break = true;
+            if ((g_pass_layout_mask >> 8 & 1u) && is_feedback_image(g_pass_images[8])) need_break = true;
+        }
+    }
+    if (gathered & kSampledPending) clears_flush(cb);  // cleared (and stored) before it is sampled
+    static const bool bytes = std::getenv("NX_TARGETS_MEMCMP") != nullptr;  // bisecting
+    bool targets_changed = !g_rendering || (bytes ? std::memcmp(&g_pass, &tt, sizeof tt) != 0 : !targets_same(g_pass, tt));
+    bool area_overflow = g_rendering && g_pass_area_tight &&
+                         (!g_state.has_viewport || g_uw_wide || area_hint.width == 0 ||
+                          area_hint.width > g_pass_area.width || area_hint.height > g_pass_area.height);
+    if (g_rendering && (need_break || targets_changed || area_overflow)) {
+        (targets_changed ? g_stats.breaks_targets : g_stats.breaks_textures)++;
+        draw_end_rendering(cb, 1);
+        if (area_overflow) {
+            area_hint = {0, 0};
+            if (uint64_t tak = tight_area_key(tt)) {
+                if (g_no_tight_area.size() >= 512) g_no_tight_area.clear();
+                g_no_tight_area.insert(tak);
+            }
+        }
+    }
+
+    const uint64_t tp2 = prof ? plat::monotonic_ns() : 0;
+    build_sets(cb, *shaders, layout);
+    const uint64_t tp3 = prof ? plat::monotonic_ns() : 0;
+    // Vertex and index data before the pass begins: a range a dispatch of this submit wrote may need a GPU copy
+    // (nvn_written.cpp), which cannot be recorded inside a pass.
+    DrawInputs in;
+    if (!draw_inputs_shared(cb, vs, indexed, c, in)) {
+        g_stats.no_indices++;
+        return false;
+    }
+    const uint64_t tp4 = prof ? plat::monotonic_ns() : 0;
+    check_vertex_ranges(vs, fs, indexed, c, in);  // NX_CHECK_VERTS (nvn_written.cpp)
+    if (!g_rendering) {
+        if (gpu_profile_on()) {
+            GpuImage* img = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
+            char label[128];
+            std::snprintf(label, sizeof label, "%ux%u L%u fs %s", img ? img->width : 0, img ? img->height : 0,
+                          t.views.level[0], fs ? fs->hash.c_str() : "-");
+            gpu_profile_mark(cb, label);
+        }
+        const uint32_t dont_care = slice_count == 1 ? compute_dont_care_colors(tt, vs, fs, mode, indexed, c) : 0u;
+        begin_rendering(cb, tt, area_hint, dont_care);
+    }
+    const uint64_t tp5 = prof ? plat::monotonic_ns() : 0;
+
+    // Pipeline: 16-entry direct-mapped cache skips building & hashing the ~740-byte PipelineKey across alternating
+    // draws (BasePass opaque / character outline / translucent / UI).
+    struct PipeFastEntry {
+        uint64_t state_gen = 0;
+        const ShaderInfo* vs = nullptr;
+        const ShaderInfo* fs = nullptr;
+        uint32_t mode = 0, color_count = 0, ufloat = 0, layered = 0;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkFormat color_fmts[8] = {};
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    static PipeFastEntry g_pipe_fast[16];
+    const uint32_t pslot = uint32_t(((uintptr_t(vs) >> 4) ^ (uintptr_t(fs) >> 4) ^ mode) & 15u);
+    PipeFastEntry& pf = g_pipe_fast[pslot];
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!uw_on() && !live_flags() && pf.pipeline && pf.state_gen == g_pipe_state_gen &&
+        pf.vs == vs && pf.fs == fs && pf.mode == mode &&
+        pf.color_count == t.color_count && pf.ufloat == g_pass_ufloat_colors &&
+        pf.depth_fmt == g_pass_depth_format && pf.layered == (slice_count > 1 ? 1u : 0u) &&
+        std::memcmp(pf.color_fmts, g_pass_color_formats, t.color_count * sizeof(VkFormat)) == 0) {
+        pipeline = pf.pipeline;
+    } else {
+        PipelineKey key;
+        std::memset(&key, 0, sizeof key);  // the key is compared byte for byte
+        key.vs = vs, key.fs = fs;
+        key.topology = mode;
+        key.attrib_count = uint32_t(std::min<size_t>(g_state.attribs.size(), 16));
+        std::copy_n(g_state.attribs.begin(), key.attrib_count, key.attribs);
+        key.stream_count = uint32_t(std::min<size_t>(g_state.streams.size(), 16));
+        std::copy_n(g_state.streams.begin(), key.stream_count, key.streams);
+        std::copy_n(g_state.blend, 8, key.blend);
+        key.color = g_state.color, key.mask = g_state.mask, key.depth = g_state.depth, key.polygon = g_state.polygon;
+        if (const uint32_t live = live_flags(); live && live_ui_draw(t)) {
+            if (live & kLiveUiAlways) key.depth.depth_func = 8;  // NVN ALWAYS
+            if (live & kLiveUiNoWrite) key.depth.depth_write = 0;
+        }
+        key.color_count = t.color_count, key.depth_clamp = g_state.depth_clamp;
+        key.alpha_to_coverage = g_state.alpha_to_coverage;
+        key.layered_3d = slice_count > 1 ? 1u : 0u;
+        if (key.layered_3d) {
+            static int logged = 0;
+            if (logged++ < 4)
+                log("nvn/vk: 3D slice-loop draw (%u slices, vs %s fs %s instances %d baseInst %d)", slice_count,
+                    vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-", c.i[3], c.i[2]);
+        }
+        for (uint32_t k = 0; k < t.color_count; k++) key.color_formats[k] = g_pass_color_formats[k];
+        key.ufloat_colors = g_pass_ufloat_colors;
+        key.depth_format = g_pass_depth_format;
+        static const bool cam_patch = !(std::getenv("NX_UW_CAMERA") && std::getenv("NX_UW_CAMERA")[0] == '0');
+        if (uw_on() && cam_patch && !g_uw_wide && t.color_count && t.colors[0]) {
+            const Texture* lt = get<Texture>(t.colors[0]);
+            if (lt && lt->format == 0x25 && (lt->flags & 8)) uw_ui_vertex_shader(vs);
+        }
+        static const bool ui_learn = std::getenv("NX_UW_UI") && std::string(std::getenv("NX_UW_UI")) == "learn";
+        const bool ui_pick = !cam_patch || (ui_learn ? uw_is_ui_vertex_shader(vs) : !g_state.depth.depth_test);
+        if (g_uw_wide && uw_vs_scaled(vs) && ui_pick) {
+            bool samples_wide = false;
+            const uint64_t count = indexed ? uint64_t(c.i[0]) : uint64_t(c.i[1]);
+            if (count <= 6)
+                for (const ResolvedTexture& r : g_textures.resolved)
+                    if (r.texture)
+                        if (GpuImage* si = image_of(r.texture); si && si->uw) samples_wide = true;
+            if (!samples_wide) key.uw_x = 1.0f / uw_factor();
+        }
+        if (uw_on()) {  // NX_UW_TRACE=<first draw>:<count>: draws (wide = a widened target)
+            static const char* e = std::getenv("NX_UW_TRACE");
+            static uint64_t from = 0, n = 0;
+            static bool init = [&] { if (e) std::sscanf(e, "%lu:%lu", &from, &n); return true; }();
+            (void)init;
+            if (e && g_stats.total >= from && g_stats.total < from + n) {
+                GpuImage* wi = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
+                const Texture* tx = t.color_count && t.colors[0] ? get<Texture>(t.colors[0]) : nullptr;
+                std::string smp;
+                for (const ResolvedTexture& r : g_textures.resolved) {
+                    GpuImage* si = r.texture ? image_of(r.texture) : nullptr;
+                    char bb[48];
+                    const Texture* st = r.texture ? get<Texture>(r.texture) : nullptr;
+                    std::snprintf(bb, sizeof bb, " %ux%u%s(f%x,fmt%x,%llx)", si ? si->width : 0, si ? si->height : 0, si && si->uw ? "w" : "", st ? st->flags : 0, st ? st->format : 0, (unsigned long long)r.texture);
+                    smp += bb;
+                }
+                log("uwsamples:%s", smp.c_str());
+                log("uwdraw %llu vs %s fs %s %s count %d tgt %ux%u fl %x fmt %x wide %d scaled %d dt %d dw %d bl %d vp %d %d %d %d", (unsigned long long)g_stats.total,
+                    vs->hash.c_str(), fs ? fs->hash.c_str() : "-", indexed ? "idx" : "arr", indexed ? c.i[0] : c.i[1],
+                    wi ? wi->width : 0, wi ? wi->height : 0, tx ? tx->flags : 0, wi ? wi->nvn_format : 0, g_uw_wide ? 1 : 0, key.uw_x > 0 ? 1 : 0,
+                    g_state.depth.depth_test, g_state.depth.depth_write, g_state.color.blend_enable[0],
+                    g_state.viewport[0], g_state.viewport[1], g_state.viewport[2], g_state.viewport[3]);
+            }
+        }
+        pipeline = graphics_pipeline(key, layout);
+        if (pipeline && !uw_on() && !live_flags()) {
+            pf.state_gen = g_pipe_state_gen;
+            pf.vs = vs, pf.fs = fs, pf.mode = mode;
+            pf.color_count = t.color_count, pf.ufloat = g_pass_ufloat_colors;
+            pf.depth_fmt = g_pass_depth_format, pf.layered = key.layered_3d;
+            std::memcpy(pf.color_fmts, g_pass_color_formats, t.color_count * sizeof(VkFormat));
+            pf.pipeline = pipeline;
+        }
+    }
+    if (!pipeline) {
+        g_stats.no_pipeline++;
+        return false;
+    }
+
+    VkViewport vp{0, 0, float(g_pass_extent.width), float(g_pass_extent.height), 0, 1};
+    if (g_state.has_viewport)
+        vp = {float(g_state.viewport[0]), float(g_state.viewport[1]), float(g_state.viewport[2]),
+              float(g_state.viewport[3]), g_state.depth_near, g_state.depth_far};
+    // NVN's upper-left window origin (what Wonder sets) maps NDC +Y to the top of the render target, like D3D;
+    // Vulkan maps it to the bottom. A negative-height viewport gives NVN's mapping, and with it NVN's front faces.
+    // (Before this, the front face was inverted instead: triangles were culled right, but every render target was
+    // upside down, which the post chain undid in some scenes and not in others: the first course showed a
+    // mirrored sky.)
+    VkRect2D sc{{0, 0}, g_pass_extent};
+    if (g_state.has_scissor)
+        sc = {{std::max(0, g_state.scissor[0]), std::max(0, g_state.scissor[1])},
+              {uint32_t(std::max(0, g_state.scissor[2])), uint32_t(std::max(0, g_state.scissor[3]))}};
+    if (g_uw_wide) {  // NX_ULTRAWIDE: the guest's 16:9 pixel spans, widened
+        if (g_state.has_viewport) {
+            int32_t x = int32_t(vp.x), w = int32_t(vp.width);
+            uw_span(x, w, g_pass_extent.width);
+            vp.x = float(x), vp.width = float(w);
+        }
+        if (g_state.has_scissor) {
+            int32_t x = sc.offset.x, w = int32_t(sc.extent.width);
+            uw_span(x, w, g_pass_extent.width);
+            sc.offset.x = x, sc.extent.width = uint32_t(w);
+        }
+    } else if (g_res_scale_target < 0.999f) {
+        const float rs = g_res_scale_target;
+        if (g_state.has_viewport) {
+            vp.x *= rs;
+            vp.y *= rs;
+            vp.width *= rs;
+            vp.height *= rs;
+        }
+        if (g_state.has_scissor) {
+            int32_t sx = sc.offset.x, sw = int32_t(sc.extent.width);
+            int32_t sy = sc.offset.y, sh = int32_t(sc.extent.height);
+            res_scale_span(sx, sw, rs, g_pass_extent.width);
+            res_scale_span(sy, sh, rs, g_pass_extent.height);
+            sc = {{sx, sy}, {uint32_t(sw), uint32_t(sh)}};
+        }
+    }
+    if (!origin_lower_left()) vp.y += vp.height, vp.height = -vp.height;  // lower-left: Vulkan's own mapping
+
+    trace_skin(indexed, c, vs, fs);
+    auto bind_and_draw = [&](uint32_t inst_count, uint32_t first_inst, bool rebind) {
+        if (g_bound.cb != cb || draw_slow(kSlowState)) g_bound = Bound{}, g_bound.cb = cb;
+        if (g_bound.pipeline != pipeline) {
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            g_bound.pipeline = pipeline, g_state_set++;
+            std::memset(g_bound.raster, 0xFF, sizeof g_bound.raster);
+        } else {
+            g_state_kept++;
+        }
+        bind_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, rebind);
+        // The vertex buffers resolved above, plus the zero stream (binding 15).
+        for (uint32_t s = 0; s < 15; s++)
+            if (in.used >> s & 1) bind_vertex(cb, s, in.vertex[s]);
+        bind_vertex(cb, 15, zero_stream());
+        set_dynamic(cb, vp, sc);
+        if (indexed) {
+            uint32_t count = uint32_t(c.i[0]);
+            if (g_bound.has_index && g_bound.index.buffer == in.index.buffer &&
+                g_bound.index.offset == in.index.offset && g_bound.index_type == in.index_type) {
+                g_state_kept++;
+            } else {
+                p_vkCmdBindIndexBuffer(cb, in.index.buffer, in.index.offset, in.index_type);
+                g_bound.has_index = true, g_bound.index = in.index, g_bound.index_type = in.index_type, g_state_set++;
+            }
+            bool q = zero_draws_on() && zero_draws_begin(cb, vs->hash + " " + (fs ? fs->hash : std::string("-")));
+            const int32_t oq = occlusion_query_begin(cb);  // P5R's occlusion culling (nvn_occlusion.cpp)
+            const int32_t voff = c.i[1] - in.vertex_shift;
+            if (!occlusion_draw(cb, true, count, inst_count, 0, voff, first_inst))
+                p_vkCmdDrawIndexed(cb, count, inst_count, 0, voff, first_inst);
+            occlusion_query_end(cb, oq);
+            if (q) zero_draws_end(cb);
+        } else {
+            bool q = zero_draws_on() && zero_draws_begin(cb, vs->hash + " " + (fs ? fs->hash : std::string("-")));
+            const int32_t oq = occlusion_query_begin(cb);
+            const uint32_t vfirst = uint32_t(c.i[0]) - uint32_t(in.vertex_shift);
+            if (!occlusion_draw(cb, false, uint32_t(c.i[1]), inst_count, vfirst, 0, first_inst))
+                p_vkCmdDraw(cb, uint32_t(c.i[1]), inst_count, vfirst, first_inst);
+            occlusion_query_end(cb, oq);
+            if (q) zero_draws_end(cb);
+        }
+    };
+    if (slice_count > 1) {
+        for (uint32_t slice = 0; slice < slice_count; slice++) {
+            if (slice > 0) {
+                draw_end_rendering(cb, 1);
+                Targets ts = tt;
+                ts.views.layer[0] = slice;
+                begin_rendering(cb, ts, area_hint);
+            }
+            bind_and_draw(1, uint32_t(c.i[2]) + slice, slice > 0);
+        }
+    } else {
+        bind_and_draw(uint32_t(std::max(1, c.i[3])), uint32_t(c.i[2]), false);
+    }
+    g_stats.done++;
+    if (g_cur_live_pass) g_cur_live_pass->draws++;
+    if (prof) {
+        const uint64_t tp6 = plat::monotonic_ns();
+        rp_gather += tp1 - tp0;
+        rp_sets += tp3 - tp2;
+        rp_inputs += tp4 - tp3;
+        rp_pass += tp5 - tp4;
+        rp_pipe += tp6 - tp5;
+        if (++rp_draws % 5000 == 0) {
+            log("nvn replay_profile (5k draws): gather=%.1fms sets=%.1fms inputs=%.1fms pass=%.1fms pipe+draw=%.1fms",
+                double(rp_gather) / 1e6, double(rp_sets) / 1e6, double(rp_inputs) / 1e6, double(rp_pass) / 1e6,
+                double(rp_pipe) / 1e6);
+            rp_gather = rp_sets = rp_inputs = rp_pass = rp_pipe = 0;
+        }
+    }
+    auto face_writes_stencil = [&](int f) {
+        if (!g_state.stencil_write_mask[f]) return false;
+        auto mut = [](uint32_t op) { return op >= 2 && op <= 8; };  // NVN: 1=KEEP, 2..8 write stencil
+        return mut(g_state.depth.stencil_fail[f]) || mut(g_state.depth.depth_fail[f]) || mut(g_state.depth.depth_pass[f]);
+    };
+    const bool ds_writes = g_state.depth.depth_write ||
+                           (g_state.depth.stencil_test && (face_writes_stencil(0) || face_writes_stencil(1)));
+    g_pass_written |= ((1u << t.color_count) - 1) | (ds_writes ? 1u << 8 : 0);
+    // NX_SNAP_FS=<hash>,<hash>[@<first draw>]: also snapshot after draws with those fragment shaders (8 at most, or
+    // NX_SNAP_FS_MAX).
+    static const std::string snap_fs = std::getenv("NX_SNAP_FS") ? std::getenv("NX_SNAP_FS") : "";
+    static const uint64_t snap_from = snap_fs.find('@') != std::string::npos
+                                          ? std::strtoull(snap_fs.c_str() + snap_fs.find('@') + 1, nullptr, 10) : 0;
+    static int snap_count = 0;
+    static const int snap_max = std::getenv("NX_SNAP_FS_MAX") ? std::atoi(std::getenv("NX_SNAP_FS_MAX")) : 8;
+    bool snap_by_fs = !snap_fs.empty() && g_stats.done >= snap_from && snap_count < snap_max &&
+                      ((fs && snap_fs.find(fs->hash) != std::string::npos) ||
+                       snap_fs.find(vs->hash) != std::string::npos) &&
+                      ++snap_count;  // the vertex shader's hash matches too
+    if ((snap_by_fs || snap_follow(t, vs, fs, g_textures.handles) || debug_snap_wanted(g_stats.done)) && t.color_count && t.colors[0])
+        if (GpuImage* snap = image_of(t.colors[0])) draw_end_rendering(cb, 6), debug_snapshot(cb, *snap, g_stats.done);
+    // NX_DUMP_ON_TARGET=<hex NVNtexture*>: every NX_DUMP_FRAMES-th draw into it asks for NX_DUMP_TEXTURES to be read
+    // back right after this submit (before later frames change them).
+    static const char* dump_env = std::getenv("NX_DUMP_ON_TARGET");
+    static const uint64_t dump_target = dump_env ? std::strtoull(dump_env, nullptr, 16) : 0;
+    if (dump_target && t.colors[0] == dump_target) g_dump_request = ++g_dump_draws;
+    // NX_DUMP_ON_FS=<fs hash>[,...]: a draw with one of these fragment shaders dumps its target 0 and what it samples.
+    static const std::string dump_fs = [] { const char* e = std::getenv("NX_DUMP_ON_FS"); return std::string(e ? e : ""); }();
+    static const uint64_t dump_from = [] { const char* e = std::getenv("NX_DUMP_FROM"); return e ? std::strtoull(e, nullptr, 10) : 0; }();
+    if (!dump_fs.empty() && fs && g_frame >= dump_from && dump_fs.find(fs->hash) != std::string::npos && g_dump_draws < 400 &&
+        t.colors[0] && image_of(t.colors[0]) && (std::getenv("NX_DUMP_ANY") || image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                                                           image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
+        debug_dump_add(t.colors[0]);
+        for (const ResolvedTexture& r : g_textures.resolved) debug_dump_add(r.texture);
+        g_dump_request = ++g_dump_draws;
+    }
+    trace_draw(t, mode, indexed, c, vs, fs, g_textures.bindings, g_textures.handles);
+    return true;
+}
+
+}  // namespace
+
+void draw_end_submit() {  // after the submit's fence: compute results to guest memory, debug snapshots
+    debug_snapshots_write();
+    for (const WriteBack& w : draw_take_write_backs()) {
+        trace_nan_write_back(w.from, w.to, w.size);
+        apply_write_back(w);
+    }
+}
+
+std::vector<WriteBack> draw_take_write_backs() {  // an asynchronous submit copies them when it is retired
+    std::vector<WriteBack> v = written_take();  // one per written range (disjoint), then NX_COMPUTE_SEPARATE's
+    v.insert(v.end(), separate_write_backs().begin(), separate_write_backs().end());
+    separate_write_backs().clear();
+    return v;
+}
+
+void draw_begin_submit() {
+    g_rendering = false;
+    g_feedback_n = 0;
+    g_vertex_pending = false, g_vertex_visible_at = g_pass_serial;  // each command buffer begins with a full barrier
+    g_bound = Bound{};  // a new command buffer
+    submit_lists_reset();
+    sets_begin_submit();
+    clears_begin_submit();
+    g_submit_ns = plat::monotonic_ns();
+    dedup_reset();
+    cache_begin_submit();
+    written_reset();
+    pipeline_begin_submit();
+}
+
+uint64_t recorded_draws();
+
+void draw_log_stats() {
+    if (g_vertex_barriers) log("nvn passes: %llu vertex-read barriers (G4)", (unsigned long long)g_vertex_barriers);
+    if (g_dont_care_passes) log("nvn passes: %llu fullscreen DONT_CARE loadOps", (unsigned long long)g_dont_care_passes);
+    g_dont_care_passes = 0;
+    dedup_log();
+    cache_log();
+    render_pass_log();
+    written_log();
+    sampled_ready_log();
+    sets_log();
+    if (g_state_set + g_state_kept)
+        log("nvn: draw state: %llu binds and sets recorded, %llu already in place", (unsigned long long)g_state_set,
+            (unsigned long long)g_state_kept);
+    g_state_set = g_state_kept = 0;
+    clears_log();
+    occlusion_log();
+    log("nvn passes ended: %llu submit end, %llu draw, %llu dispatch, %llu clear of other targets, %llu clear larger than "
+        "the pass, %llu copy, %llu snapshot, %llu SetRenderTargets", (unsigned long long)g_pass_ends[0],
+        (unsigned long long)g_pass_ends[1], (unsigned long long)g_pass_ends[2], (unsigned long long)g_pass_ends[3],
+        (unsigned long long)g_pass_ends[4], (unsigned long long)g_pass_ends[5], (unsigned long long)g_pass_ends[6],
+        (unsigned long long)g_pass_ends[7]);
+    Stats& t = g_stats;
+    log("nvn draws: %llu recorded, %llu replayed:", (unsigned long long)recorded_draws(), (unsigned long long)t.total);
+    log("nvn draws: %llu total, %llu done, %llu no program, %llu no vertex shader, %llu no pipeline, %llu no indices",
+        (unsigned long long)t.total, (unsigned long long)t.done, (unsigned long long)t.no_program,
+        (unsigned long long)t.no_vertex, (unsigned long long)t.no_pipeline, (unsigned long long)t.no_indices);
+    log("nvn passes: %llu ended by a draw's texture uploads or layout changes, %llu by new targets, %llu dispatches",
+        (unsigned long long)t.breaks_textures, (unsigned long long)t.breaks_targets, (unsigned long long)t.dispatches);
+}
+
+void pass_end_only(VkCommandBuffer cb, int reason) {
+    if (!g_rendering) return;
+    g_pass_ends[reason & 7]++, trace_pass("end: reason", g_pass, uint32_t(reason), 0);
+    if (g_render_pass)
+        p_vkCmdEndRenderPass(cb);
+    else
+        p_vkCmdEndRendering(cb);
+    g_rendering = false;
+    g_bound = Bound{};  // each render pass instance requires pipelines and dynamic state to be bound
+    // What the pass wrote is read by what follows (sampled, copied, loaded by the next pass), and what it sampled may
+    // be rendered over next. The images stay GENERAL, so transition() records no barrier. Metal (MoltenVK) and the
+    // Intel driver ordered passes anyway; NVIDIA overlaps them, and later passes read half-written tiles: the course
+    // HUD in blocks (DEBUG-2 #71). NX_NO_PASS_BARRIER=1: none, as before (bisecting).
+    // Narrow (PHASE4.md G4; NX_PASS_BARRIER_NARROW=1): the later stages only, so the next pass's vertex work and
+    // binning may start while this one finishes. A draw whose vertex shader samples a rendered image gets a barrier
+    // of its own first (vertex_read_barrier). By default ALL_COMMANDS, as before.
+    static const bool no_barrier = std::getenv("NX_NO_PASS_BARRIER") != nullptr;
+    if (!no_barrier) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        VkPipelineStageFlags dst = narrow_pass_barrier()
+                                       ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                       : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        g_vertex_pending |= narrow_pass_barrier();
+    }
+    g_pass_serial++;
+    for (uint32_t k = 0; k < 9; k++)  // this pass's targets only (the other slots may name freed images)
+        if ((k < g_pass.color_count || (k == 8 && g_pass.depth)) && g_pass_images[k]) {
+            g_pass_images[k]->rendered_at = g_pass_serial;
+            if (g_render_pass && (g_pass_layout_mask >> k & 1u))
+                g_pass_images[k]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+    g_pass_layout_mask = 0;
+    g_cur_live_pass = nullptr;
+    gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
+}
+void draw_end_rendering(VkCommandBuffer cb, int reason) {  // and the pending clears (nvn_clears.cpp)
+    pass_end_only(cb, reason);
+    clears_flush(cb);
+}
+bool pass_open() { return g_rendering; }
+bool pass_open_on(const Targets& t) { return g_rendering && targets_same(g_pass, t); }
+VkExtent2D pass_extent() { return g_pass_area.width && g_pass_area.height ? g_pass_area : g_pass_extent; }
+void pass_begin(VkCommandBuffer cb, const Targets& t) { begin_rendering(cb, t); }
+// After a clear inside the pass (nvn_clears.cpp). A masked one is a fullscreen draw with its own pipeline, viewport
+// and scissor (nvn_mask_clear.cpp): the next draw sets everything again.
+void pass_mark_written(uint32_t bits) { g_pass_written |= bits, g_bound = Bound{}; }
+
+bool replay::pass_wrote(const GpuImage* img) {
+    if (!g_rendering || !img) return false;
+    uint32_t hit = g_pass.depth && g_pass_images[8] == img ? 1u << 8 : 0;
+    for (uint32_t c = 0; c < g_pass.color_count; c++)
+        if (g_pass.colors[c] && g_pass_images[c] == img) hit |= 1u << c;
+    return (hit & g_pass_written) != 0;
+}
+
+bool replay::is_feedback_image(const GpuImage* img) {
+    if (!img || !g_feedback_n) return false;
+    for (uint32_t i = 0; i < g_feedback_n; i++)
+        if (g_feedback_imgs[i] == img) return true;
+    return false;
+}
+
+void replay::draw_live_pass_log(uint64_t frames) {
+    if (!frames || g_live_passes.empty()) return;
+    std::vector<LivePassStat> v;
+    v.reserve(g_live_passes.size());
+    for (const auto& [k, ps] : g_live_passes) v.push_back(ps);
+    std::sort(v.begin(), v.end(), [](const LivePassStat& a, const LivePassStat& b) {
+        return a.draws != b.draws ? a.draws > b.draws : a.passes > b.passes;
+    });
+    std::string s;
+    size_t n = std::min<size_t>(6, v.size());
+    for (size_t i = 0; i < n; i++) {
+        char b[96];
+        std::snprintf(b, sizeof b, " %ux%u(f%#x%s:%.1fp/%.0fd)", v[i].w, v[i].h, v[i].fmt,
+                      v[i].depth_only ? ",D" : "", double(v[i].passes) / double(frames),
+                      double(v[i].draws) / double(frames));
+        s += b;
+    }
+    log("[LIVE-PASS] top targets/frame:%s", s.c_str());
+    g_live_passes.clear();
+    g_cur_live_pass = nullptr;
+}
+
+uint64_t submit_start_ns() { return g_submit_ns; }
+
+// Entry points of the draws and dispatches for draw_command (nvn_draw_state.cpp).
+bool draw_call(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, const Cmd& c) {
+    return draw(cb, t, mode, indexed, c);
+}
+void dispatch_call(VkCommandBuffer cb, const Cmd& c) { dispatch(cb, c); }
+
+uint64_t draw_take_dump_request() {
+    uint64_t r = g_dump_request;
+    g_dump_request = 0;
+    return r;
+}
+
+}  // namespace nx::nvn
